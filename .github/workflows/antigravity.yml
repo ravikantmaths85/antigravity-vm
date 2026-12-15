@@ -1,0 +1,101 @@
+name: Antigravity Public Host
+
+on:
+  workflow_dispatch:
+    inputs:
+      cycle:
+        description: "Chain cycle counter"
+        required: false
+        default: "1"
+
+permissions:
+  contents: write
+
+jobs:
+  host-vm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+
+    env:
+      VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+      AGY_AUTH_B64: ${{ secrets.AGY_AUTH_B64 }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Protect sensitive files from public commits
+        run: |
+          cat << 'EOF' > .gitignore
+          .gemini/
+          .vnc/
+          *.log
+          EOF
+
+      - name: Install Virtual Desktop & Google Antigravity CLI
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb xfce4 xfce4-terminal x11vnc novnc websockify dbus-x11
+          curl -fsSL https://antigravity.google/cli/install.sh | bash
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Restore Saved Google Auth
+        run: |
+          if [ -n "$AGY_AUTH_B64" ]; then
+            echo "$AGY_AUTH_B64" | base64 -d | tar -xzf - -C ~
+            echo "Restored cached Antigravity credentials."
+          else
+            echo "AGY_AUTH_B64 not set yet. Complete one-time login via VNC."
+          fi
+
+      - name: Start Virtual Desktop, Tunnel & Antigravity Daemon
+        run: |
+          mkdir -p ~/.vnc
+          x11vnc -storepasswd "$VNC_PASSWORD" ~/.vnc/passwd
+
+          export DISPLAY=:1
+          Xvfb :1 -screen 0 1366x768x24 &
+          sleep 2
+          startxfce4 &
+          sleep 3
+          x11vnc -display :1 -rfbauth ~/.vnc/passwd -forever -shared -rfbport 5900 -bg
+          websockify -D --web=/usr/share/novnc/ 6080 localhost:5900
+
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+          chmod +x /tmp/cloudflared
+          /tmp/cloudflared tunnel --url http://localhost:6080 --no-autoupdate > /tmp/cf.log 2>&1 &
+
+          for i in $(seq 1 15); do
+            URL=$(grep -o 'https://[-0-9a-z]*\.trycloudflare\.com' /tmp/cf.log | head -n 1)
+            if [ -n "$URL" ]; then
+              echo "======================================================"
+              echo "iPad Browser Desktop URL: $URL/vnc.html"
+              echo "======================================================"
+              break
+            fi
+            sleep 2
+          done
+
+          export PATH="$HOME/.local/bin:$PATH"
+          agy remote-control start --name "github-vm" || true
+
+          echo "Running cycle ${{ github.event.inputs.cycle }} for 5 hours..."
+          sleep 18000
+
+      - name: Save Workspace Changes
+        if: always()
+        run: |
+          git config user.name "antigravity-bot"
+          git config user.email "actions@github.com"
+          git add -A
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Checkpoint cycle ${{ github.event.inputs.cycle }}" && git push)
+
+      - name: Trigger Next Chained Run
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.CHAIN_PAT }}
+        run: |
+          NEXT_CYCLE=$(( ${{ github.event.inputs.cycle }} + 1 ))
+          gh workflow run antigravity.yml \
+            --repo "${{ github.repository }}" \
+            -f cycle="$NEXT_CYCLE"
